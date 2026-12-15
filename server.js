@@ -103,6 +103,88 @@ app.get("/obras", (req, res) => {
   });
 });
 
+   // GET /obras/:folio: una sola obra
+   app.get("/obras/:folio", (req, res) => {
+     const folio = req.params.folio.replace(/[^\w\-]/g, "");
+     const ruta = path.join(OBRAS_DIR, `${folio}.json`);
+     fs.readFile(ruta, "utf8", (err, contenido) => {
+       if (err) return res.status(404).json({ error: "Obra no encontrada." });
+       res.json(JSON.parse(contenido));
+     });
+   });
+
+// similitud backend
+// Palabras que no aportan significado y se ignoran al comparar
+const PALABRAS_VACIAS = new Set([
+  "de", "la", "el", "los", "las", "un", "una", "unos", "unas", "y", "o", "en",
+  "que", "por", "con", "para", "del", "al", "se", "su", "sus", "es", "lo",
+  "como", "mas", "pero", "sin", "sobre", "este", "esta", "estos", "estas",
+]);
+
+// Convierte un texto en un conjunto de palabras clave:
+// minúsculas, sin acentos, sin signos, sin palabras vacías ni de 1-2 letras
+function extraerPalabras(texto = "") {
+  const palabras = texto
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter((palabra) => palabra.length > 2 && !PALABRAS_VACIAS.has(palabra));
+  return new Set(palabras);
+}
+
+// Palabras clave que aparecen en los dos textos
+function palabrasEnComun(a, b) {
+  const palabrasB = extraerPalabras(b);
+  return [...extraerPalabras(a)].filter((palabra) => palabrasB.has(palabra));
+}
+
+// Devuelve un porcentaje de 0 a 100
+function compararTextos(a, b) {
+  const palabrasA = extraerPalabras(a);
+  const palabrasB = extraerPalabras(b);
+  const unicas = new Set([...palabrasA, ...palabrasB]);
+  if (unicas.size === 0) return 0;
+
+  const comunes = [...palabrasA].filter((palabra) => palabrasB.has(palabra)).length;
+  return Math.round((comunes / unicas.size) * 100);
+}
+
+// GET /obras/:folio/similares: las 3 obras más parecidas a la indicada
+app.get("/obras/:folio/similares", (req, res) => {
+  const folio = req.params.folio.replace(/[^\w\-]/g, "");
+
+  let obras;
+  try {
+    obras = fs
+      .readdirSync(OBRAS_DIR)
+      .filter((nombre) => nombre.endsWith(".json"))
+      .map((nombre) => JSON.parse(fs.readFileSync(path.join(OBRAS_DIR, nombre), "utf8")));
+  } catch {
+    return res.status(500).json({ error: "No se pudieron leer las obras." });
+  }
+
+  const original = obras.find((obra) => obra.folio === folio);
+  if (!original) return res.status(404).json({ error: "Obra no encontrada." });
+
+  const textoOriginal = `${original.titulo} ${original.descripcion || ""}`;
+
+  const similares = obras
+    .filter((obra) => obra.folio !== folio)
+    .map((obra) => {
+      const texto = `${obra.titulo} ${obra.descripcion || ""}`;
+      return {
+        obra,
+        similitud: compararTextos(textoOriginal, texto),
+        palabrasComunes: palabrasEnComun(textoOriginal, texto),
+      };
+    })
+    .sort((a, b) => b.similitud - a.similitud)
+    .slice(0, 3);
+
+  res.json({ original, similares });
+});
+
 // Errores de multer (por ejemplo, archivo demasiado grande)
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
