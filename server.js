@@ -185,6 +185,150 @@ app.get("/obras/:folio/similares", (req, res) => {
   res.json({ original, similares });
 });
 
+// 7. casos
+
+
+const CASOS_DIR = path.join(__dirname, "data", "casos");
+fs.mkdirSync(CASOS_DIR, { recursive: true });
+
+const PREFIJO_CASO = "CASO-0229"; // CASO-<últimos 4 dígitos de tu boleta>
+const ESTADOS = ["Reportado", "En revisión", "Resuelto"];
+
+// Orden lógico: cada estado solo puede avanzar al siguiente
+const TRANSICIONES = {
+  Reportado: "En revisión",
+  "En revisión": "Resuelto",
+};
+
+function limpiarFolio(folio) {
+  return String(folio).replace(/[^\w\-]/g, "");
+}
+
+function leerObra(folio) {
+  try {
+    const ruta = path.join(OBRAS_DIR, `${limpiarFolio(folio)}.json`);
+    return JSON.parse(fs.readFileSync(ruta, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function leerCasos() {
+  return fs
+    .readdirSync(CASOS_DIR)
+    .filter((nombre) => nombre.endsWith(".json"))
+    .map((nombre) => JSON.parse(fs.readFileSync(path.join(CASOS_DIR, nombre), "utf8")));
+}
+
+// CASO-0229-001, CASO-0229-002, ...
+function siguienteFolioCaso() {
+  const numeros = leerCasos()
+    .map((caso) => parseInt(caso.folio.split("-").pop(), 10))
+    .filter(Number.isFinite);
+  const siguiente = (numeros.length ? Math.max(...numeros) : 0) + 1;
+  return `${PREFIJO_CASO}-${String(siguiente).padStart(3, "0")}`;
+}
+
+// POST /casos: crea un caso nuevo en estado "Reportado"
+app.post("/casos", (req, res) => {
+  const { folioObraOriginal, folioObraSospechosa, porcentajeSimilitud } = req.body ?? {};
+
+  const original = leerObra(folioObraOriginal);
+  const sospechosa = leerObra(folioObraSospechosa);
+  if (!original || !sospechosa) {
+    return res.status(400).json({ error: "Las dos obras deben existir." });
+  }
+  if (original.folio === sospechosa.folio) {
+    return res.status(400).json({ error: "Una obra no puede reportarse contra sí misma." });
+  }
+
+  const porcentaje = Number(porcentajeSimilitud);
+  if (!Number.isFinite(porcentaje) || porcentaje < 0 || porcentaje > 100) {
+    return res.status(400).json({ error: "El porcentaje de similitud debe estar entre 0 y 100." });
+  }
+
+  const duplicado = leerCasos().find(
+    (caso) =>
+      caso.folioObraOriginal === original.folio &&
+      caso.folioObraSospechosa === sospechosa.folio &&
+      caso.estado !== "Resuelto"
+  );
+  if (duplicado) {
+    return res
+      .status(409)
+      .json({ error: `Ya existe el caso ${duplicado.folio} para estas dos obras.` });
+  }
+
+  const ahora = new Date().toISOString();
+  const caso = {
+    folio: siguienteFolioCaso(),
+    folioObraOriginal: original.folio,
+    folioObraSospechosa: sospechosa.folio,
+    porcentajeSimilitud: Math.round(porcentaje),
+    estado: "Reportado",
+    fechaReporte: ahora,
+    fechaEstado: ahora, // desde cuándo está en su estado actual
+    historial: [{ estado: "Reportado", fecha: ahora }],
+  };
+
+  fs.writeFileSync(path.join(CASOS_DIR, `${caso.folio}.json`), JSON.stringify(caso, null, 2));
+  res.status(201).json({ mensaje: "Caso creado.", caso });
+});
+
+// GET /casos: todos los casos, con el título de cada obra
+app.get("/casos", (req, res) => {
+  try {
+    const casos = leerCasos()
+      .sort((a, b) => a.folio.localeCompare(b.folio))
+      .map((caso) => ({
+        ...caso,
+        tituloOriginal: leerObra(caso.folioObraOriginal)?.titulo ?? caso.folioObraOriginal,
+        tituloSospechosa: leerObra(caso.folioObraSospechosa)?.titulo ?? caso.folioObraSospechosa,
+      }));
+    res.json(casos);
+  } catch {
+    res.status(500).json({ error: "No se pudieron leer los casos." });
+  }
+});
+
+// PATCH /casos/:folio/estado: cambia el estado de un caso
+app.patch("/casos/:folio/estado", (req, res) => {
+  const folio = limpiarFolio(req.params.folio);
+  const rutaCaso = path.join(CASOS_DIR, `${folio}.json`);
+
+  let caso;
+  try {
+    caso = JSON.parse(fs.readFileSync(rutaCaso, "utf8"));
+  } catch {
+    return res.status(404).json({ error: "Caso no encontrado." });
+  }
+
+  const nuevoEstado = (req.body ?? {}).estado;
+  if (!ESTADOS.includes(nuevoEstado)) {
+    return res.status(400).json({ error: `Estado inválido. Usa: ${ESTADOS.join(", ")}.` });
+  }
+
+  // COMMIT 4: validación de transiciones (Reportado → En revisión → Resuelto).
+  // Para el commit 1, comenta este bloque; para el commit 4, descoméntalo.
+  if (TRANSICIONES[caso.estado] !== nuevoEstado) {
+    const permitido = TRANSICIONES[caso.estado];
+    return res.status(400).json({
+      error: permitido
+        ? `Transición inválida: un caso "${caso.estado}" solo puede pasar a "${permitido}".`
+        : `Transición inválida: el caso ya está "${caso.estado}" y no puede cambiar.`,
+    });
+  }
+
+  const ahora = new Date().toISOString();
+  caso.estado = nuevoEstado;
+  caso.fechaEstado = ahora;
+  caso.historial.push({ estado: nuevoEstado, fecha: ahora });
+
+  fs.writeFileSync(rutaCaso, JSON.stringify(caso, null, 2));
+  res.json({ mensaje: "Estado actualizado.", caso });
+});
+
+
 // Errores de multer (por ejemplo, archivo demasiado grande)
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
